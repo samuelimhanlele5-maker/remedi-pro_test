@@ -330,8 +330,6 @@ export interface DatabaseSchema {
   learningHubs: LearningHub[];
   hubMembers: HubMember[];
   hubMaterials: HubMaterial[];
-  flashcardDecks: any[];
-  flashcards: any[];
   follows: Follow[];
   auditLogs: AuditLog[];
   paymentRequests: PaymentRequest[];
@@ -354,7 +352,14 @@ export function generateCreatorCode(existingCodes: string[] = []): string {
 // When DATABASE_URL is set (Vercel + Neon/Supabase Postgres) data lives in Postgres.
 // When it is not set (local dev), the app falls back to data/remedi_db.json as before.
 const DATABASE_URL = process.env.DATABASE_URL || process.env.POSTGRES_URL;
-const pool = DATABASE_URL ? new pg.Pool({ connectionString: DATABASE_URL, max: 2 }) : null;
+// Supabase (and its pooler) uses a certificate chain that Node does not trust by default,
+// and sslmode in the link would override our setting, so for Supabase we remove it and set SSL ourselves.
+function poolConfig(url: string): pg.PoolConfig {
+  if (!/supabase\.(co|com)/i.test(url)) return { connectionString: url, max: 2 };
+  const clean = url.replace(/([?&])sslmode=[^&]*&?/i, '$1').replace(/[?&]$/, '');
+  return { connectionString: clean, max: 2, ssl: { rejectUnauthorized: false } };
+}
+const pool = DATABASE_URL ? new pg.Pool(poolConfig(DATABASE_URL)) : null;
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'remedi_db.json');
@@ -386,8 +391,6 @@ const INITIAL_DB: DatabaseSchema = {
   learningHubs: [],
   hubMembers: [],
   hubMaterials: [],
-  flashcardDecks: [],
-  flashcards: [],
   follows: [],
   auditLogs: [],
   paymentRequests: [],
@@ -549,8 +552,6 @@ class DatabaseManager {
         isMemberOnly: mat.isMemberOnly !== false,
       })),
       follows: parsed.follows || INITIAL_DB.follows || [],
-      flashcardDecks: parsed.flashcardDecks || [],
-      flashcards: parsed.flashcards || [],
       auditLogs: parsed.auditLogs || INITIAL_DB.auditLogs,
       paymentRequests: parsed.paymentRequests || INITIAL_DB.paymentRequests,
       systemSettings: {

@@ -33,11 +33,7 @@ export const apiRouter = Router();
 // Recalculates every saved attempt from its saved answers. It records an audit entry so it runs only once.
 const SCORE_REPAIR_QUIZ_ID = 'quiz_1797692065604_7u8kv';
 const SCORE_REPAIR_MARKER = 'SCORE_REPAIR_LETTER_ANSWERS';
-let scoreRepairChecked = false;
-
 function runScoreRepairOnce() {
-  if (scoreRepairChecked) return;
-  scoreRepairChecked = true;
   const existing = dbManager.getData();
   if (existing.auditLogs.some((l) => l.action === SCORE_REPAIR_MARKER)) return;
   if (!existing.quizzes.some((q) => q.id === SCORE_REPAIR_QUIZ_ID)) return;
@@ -115,8 +111,9 @@ function runScoreRepairOnce() {
   });
 }
 
-apiRouter.use((_req: Request, _res: Response, next: () => void) => {
-  runScoreRepairOnce();
+// Only write requests (POST/PUT/PATCH/DELETE) can save changes, so the repair runs on the first write after deploy.
+apiRouter.use((req: Request, _res: Response, next: () => void) => {
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) runScoreRepairOnce();
   next();
 });
 

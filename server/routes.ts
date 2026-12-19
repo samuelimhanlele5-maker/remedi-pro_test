@@ -29,6 +29,97 @@ import {
 
 export const apiRouter = Router();
 
+// One-time automatic repair for "THINK BIG SCIENCE TUTORIAL 0.2" (answers stored as letters).
+// Recalculates every saved attempt from its saved answers. It records an audit entry so it runs only once.
+const SCORE_REPAIR_QUIZ_ID = 'quiz_1797692065604_7u8kv';
+const SCORE_REPAIR_MARKER = 'SCORE_REPAIR_LETTER_ANSWERS';
+let scoreRepairChecked = false;
+
+function runScoreRepairOnce() {
+  if (scoreRepairChecked) return;
+  scoreRepairChecked = true;
+  const existing = dbManager.getData();
+  if (existing.auditLogs.some((l) => l.action === SCORE_REPAIR_MARKER)) return;
+  if (!existing.quizzes.some((q) => q.id === SCORE_REPAIR_QUIZ_ID)) return;
+
+  dbManager.update((state) => {
+    const quiz = state.quizzes.find((q) => q.id === SCORE_REPAIR_QUIZ_ID);
+    if (!quiz) return;
+    const changed: Record<string, { finalScore: number; percentage: number }> = {};
+
+    state.attempts
+      .filter((a) => a.quizId === quiz.id)
+      .forEach((attempt) => {
+        const chosen: string[] = Array.isArray(attempt.selectedSubjects) && attempt.selectedSubjects.length > 0
+          ? attempt.selectedSubjects
+          : quiz.subjects;
+        const relevant = state.questions.filter(
+          (q) => q.quizId === quiz.id && chosen.includes(q.subject)
+        );
+        const answers = (attempt.answers || {}) as Record<string, string>;
+        let totalCorrect = 0;
+        const subjectScores: Record<string, { total: number; correct: number; percentage: number; scaledScore: number }> = {};
+        chosen.forEach((sub: string) => {
+          subjectScores[sub] = { total: 0, correct: 0, percentage: 0, scaledScore: 0 };
+        });
+        relevant.forEach((q) => {
+          const studentAnswer = answers[q.id];
+          const isCorrect = studentAnswer !== undefined &&
+            String(studentAnswer).trim().toLowerCase() === resolveCorrectAnswer(q).trim().toLowerCase();
+          const sub = q.subject || 'General';
+          if (!subjectScores[sub]) subjectScores[sub] = { total: 0, correct: 0, percentage: 0, scaledScore: 0 };
+          subjectScores[sub].total += 1;
+          if (isCorrect) {
+            subjectScores[sub].correct += 1;
+            totalCorrect += 1;
+          }
+        });
+        const subjectCount = Object.keys(subjectScores).length || 1;
+        const scalePerSubject = quiz.scoreScale / subjectCount;
+        Object.keys(subjectScores).forEach((sub) => {
+          const sc = subjectScores[sub];
+          sc.percentage = sc.total > 0 ? Math.round((sc.correct / sc.total) * 100) : 0;
+          sc.scaledScore = Math.round((sc.percentage / 100) * scalePerSubject);
+        });
+        const totalQuestions = relevant.length;
+        const overall = totalQuestions > 0 ? totalCorrect / totalQuestions : 0;
+        const finalScore = Math.round(overall * quiz.scoreScale);
+
+        attempt.subjectScores = subjectScores;
+        attempt.totalQuestions = totalQuestions;
+        attempt.correctCount = totalCorrect;
+        attempt.wrongCount = totalQuestions - totalCorrect;
+        attempt.finalScore = finalScore;
+        attempt.formattedScore = `${finalScore}/${quiz.scoreScale}`;
+        changed[attempt.id] = { finalScore, percentage: Math.round(overall * 100) };
+      });
+
+    // Keep learning-hub history in step with the corrected scores
+    state.hubMembers.forEach((m) => {
+      (m.completedAssessments || []).forEach((rec) => {
+        const fix = changed[rec.id];
+        if (fix) {
+          rec.finalScore = fix.finalScore;
+          rec.percentage = fix.percentage;
+        }
+      });
+    });
+
+    state.auditLogs.unshift({
+      id: generateId('log'),
+      action: SCORE_REPAIR_MARKER,
+      details: `Recalculated ${Object.keys(changed).length} attempts for "${quiz.title}" from saved answers (letter answers resolved to option text).`,
+      actor: 'system',
+      timestamp: new Date().toISOString(),
+    });
+  });
+}
+
+apiRouter.use((_req: Request, _res: Response, next: () => void) => {
+  runScoreRepairOnce();
+  next();
+});
+
 // Helper to generate unique IDs
 function generateId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
@@ -2631,4 +2722,552 @@ apiRouter.post('/hubs/:id/topics', (req: Request, res: Response) => {
 // Read one topic
 apiRouter.get('/hubs/:id/topics/:topicId', (req: Request, res: Response) => {
   const c = topicContext(req, res);
-  if (!c
+  if (!c) return;
+  const topic = c.db.hubTopics.find((t) => t.id === req.params.topicId && t.hubId === c.hub.id);
+  if (!topic) return res.status(404).json({ error: 'Topic not found.' });
+  if (c.manage) return res.json({ topic });
+  if (!c.isActive) return res.status(403).json({ error: 'Join this hub to read its topics.' });
+  if (topic.status !== 'published') return res.status(404).json({ error: 'Topic not found.' });
+  if (!visibleSubjects(c.hub, c.member).some((s) => sameName(s, topic.subject))) {
+    return res.status(403).json({ error: 'This topic is in a subject you did not choose.' });
+  }
+  const p = topicProgressFor(c.db, c.hub.id, topic.id, c.user!.id);
+  return res.json({
+    topic: {
+      id: topic.id,
+      subject: topic.subject,
+      title: topic.title,
+      blocks: topic.blocks,
+      quiz: studentQuiz(topic),
+      myProgress: { contentDone: !!p?.contentDone, bestPct: p?.bestPct ?? null, lastPct: p?.lastPct ?? null, attempts: p?.attempts ?? 0, completed: isTopicCompleted(topic, p) },
+    },
+  });
+});
+
+// Edit a topic: title, subject, blocks, quiz
+apiRouter.put('/hubs/:id/topics/:topicId', (req: Request, res: Response) => {
+  const c = topicContext(req, res);
+  if (!c) return;
+  if (!c.manage) return res.status(403).json({ error: 'Only the hub owner or admin can edit topics.' });
+  const topic = c.db.hubTopics.find((t) => t.id === req.params.topicId && t.hubId === c.hub.id);
+  if (!topic) return res.status(404).json({ error: 'Topic not found.' });
+  const patch: Partial<HubTopic> = {};
+  if (req.body.title !== undefined) {
+    const title = String(req.body.title || '').trim();
+    if (!title || title.length > 150) return res.status(400).json({ error: 'Topic title is required (150 characters at most).' });
+    patch.title = title;
+  }
+  if (req.body.subject !== undefined) {
+    const subject = (c.hub.subjects || []).find((s) => sameName(s, String(req.body.subject)));
+    if (!subject) return res.status(400).json({ error: 'Choose one of the hub subjects.' });
+    patch.subject = subject;
+  }
+  if (req.body.blocks !== undefined) {
+    const b = cleanBlocks(req.body.blocks);
+    if (b.error) return res.status(400).json({ error: b.error });
+    patch.blocks = b.blocks;
+  }
+  if (req.body.quiz !== undefined) {
+    const q = cleanQuiz(req.body.quiz);
+    if (q.error) return res.status(400).json({ error: q.error });
+    patch.quiz = q.quiz;
+  }
+  dbManager.update((state) => {
+    const t = state.hubTopics.find((x) => x.id === topic.id);
+    if (t) {
+      Object.assign(t, patch, { updatedAt: new Date().toISOString() });
+      // a published topic must keep some content
+      if (t.status === 'published' && t.blocks.length === 0) t.status = 'draft';
+    }
+  });
+  const updated = dbManager.getData().hubTopics.find((t) => t.id === topic.id);
+  return res.json({ topic: updated });
+});
+
+// Publish or unpublish
+apiRouter.post('/hubs/:id/topics/:topicId/publish', (req: Request, res: Response) => {
+  const c = topicContext(req, res);
+  if (!c) return;
+  if (!c.manage) return res.status(403).json({ error: 'Only the hub owner or admin can publish topics.' });
+  const topic = c.db.hubTopics.find((t) => t.id === req.params.topicId && t.hubId === c.hub.id);
+  if (!topic) return res.status(404).json({ error: 'Topic not found.' });
+  const publish = req.body?.published !== false;
+  if (publish && topic.blocks.length === 0) return res.status(400).json({ error: 'Add some content before publishing.' });
+  dbManager.update((state) => {
+    const t = state.hubTopics.find((x) => x.id === topic.id);
+    if (t) {
+      t.status = publish ? 'published' : 'draft';
+      t.updatedAt = new Date().toISOString();
+    }
+  });
+  return res.json({ ok: true, status: publish ? 'published' : 'draft' });
+});
+
+// Delete a topic
+apiRouter.delete('/hubs/:id/topics/:topicId', (req: Request, res: Response) => {
+  const c = topicContext(req, res);
+  if (!c) return;
+  if (!c.manage) return res.status(403).json({ error: 'Only the hub owner or admin can delete topics.' });
+  const topic = c.db.hubTopics.find((t) => t.id === req.params.topicId && t.hubId === c.hub.id);
+  if (!topic) return res.status(404).json({ error: 'Topic not found.' });
+  dbManager.update((state) => {
+    state.hubTopics = state.hubTopics.filter((t) => t.id !== topic.id);
+    state.topicProgress = state.topicProgress.filter((p) => p.topicId !== topic.id);
+  });
+  return res.json({ ok: true });
+});
+
+// Student: "I have finished reading this topic" (unlocks its quiz)
+apiRouter.post('/hubs/:id/topics/:topicId/complete', (req: Request, res: Response) => {
+  const c = topicContext(req, res);
+  if (!c) return;
+  if (!c.user || !c.isActive) return res.status(403).json({ error: 'Only approved members can do this.' });
+  const topic = c.db.hubTopics.find((t) => t.id === req.params.topicId && t.hubId === c.hub.id && t.status === 'published');
+  if (!topic) return res.status(404).json({ error: 'Topic not found.' });
+  if (!visibleSubjects(c.hub, c.member).some((s) => sameName(s, topic.subject))) {
+    return res.status(403).json({ error: 'This topic is in a subject you did not choose.' });
+  }
+  dbManager.update((state) => {
+    let p = state.topicProgress.find((x) => x.hubId === c.hub.id && x.topicId === topic.id && x.userId === c.user!.id);
+    if (!p) {
+      p = { id: generateId('tp'), hubId: c.hub.id, topicId: topic.id, userId: c.user!.id, contentDone: true, attempts: 0, history: [] };
+      state.topicProgress.push(p);
+    } else {
+      p.contentDone = true;
+    }
+  });
+  return res.json({ ok: true });
+});
+
+// Student: submit the end-of-topic quiz. The server marks it and only then reveals answers and explanations.
+apiRouter.post('/hubs/:id/topics/:topicId/quiz/submit', (req: Request, res: Response) => {
+  const c = topicContext(req, res);
+  if (!c) return;
+  if (!c.user || !c.isActive) return res.status(403).json({ error: 'Only approved members can take this quiz.' });
+  const topic = c.db.hubTopics.find((t) => t.id === req.params.topicId && t.hubId === c.hub.id && t.status === 'published');
+  if (!topic) return res.status(404).json({ error: 'Topic not found.' });
+  if (!visibleSubjects(c.hub, c.member).some((s) => sameName(s, topic.subject))) {
+    return res.status(403).json({ error: 'This topic is in a subject you did not choose.' });
+  }
+  if (topic.quiz.length === 0) return res.status(400).json({ error: 'This topic has no quiz.' });
+  const before = topicProgressFor(c.db, c.hub.id, topic.id, c.user.id);
+  if (!before?.contentDone) return res.status(400).json({ error: 'Finish reading the topic before taking its quiz.' });
+
+  const given = req.body?.answers && typeof req.body.answers === 'object' ? req.body.answers : {};
+  const results = topic.quiz.map((q) => {
+    const raw = given[q.id];
+    const chosen = Number.isInteger(raw) && raw >= 0 && raw < q.options.length ? (raw as number) : null;
+    return {
+      questionId: q.id,
+      chosenIndex: chosen,
+      correct: chosen === q.answerIndex,
+      correctIndex: q.answerIndex,
+      explanation: q.explanation || null,
+    };
+  });
+  const score = results.filter((r) => r.correct).length;
+  const total = topic.quiz.length;
+  const pct = Math.round((score / total) * 100);
+  const now = new Date().toISOString();
+
+  dbManager.update((state) => {
+    const p = state.topicProgress.find((x) => x.hubId === c.hub.id && x.topicId === topic.id && x.userId === c.user!.id);
+    if (p) {
+      p.attempts += 1;
+      p.lastPct = pct;
+      p.lastAt = now;
+      p.bestPct = Math.max(p.bestPct ?? 0, pct);
+      p.history = [...p.history, { pct, at: now }].slice(-20);
+    }
+  });
+  const after = topicProgressFor(dbManager.getData(), c.hub.id, topic.id, c.user.id);
+  return res.json({ score, total, pct, passed: pct >= PASS_MARK, results, completed: isTopicCompleted(topic, after), bestPct: after?.bestPct ?? pct });
+});
+
+// Student dashboard: progress for the subjects they chose
+// Upload one file (max 4 MB) and get back a public URL.
+// The browser sends the raw file as the request body.
+apiRouter.post(
+  '/uploads',
+  raw({ type: '*/*', limit: '4mb' }),
+  async (req: Request, res: Response) => {
+    const user = getAuthUser(req);
+    if (!user) return res.status(401).json({ error: 'Sign in first.' });
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ error: 'No file received.' });
+    }
+
+    const safeName = String(req.query.name || 'file').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
+    const contentType = String(req.headers['content-type'] || 'application/octet-stream');
+
+    try {
+      const blob = await put(`uploads/${user.id}/${Date.now()}-${safeName}`, req.body, {
+        access: 'public',
+        contentType,
+      });
+      return res.json({ url: blob.url, pathname: blob.pathname, name: safeName });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Upload failed.' });
+    }
+  }
+);
+
+// Generate comprehension Q&A cards from a photo of notes. The image is not stored.
+function cleanText(value: unknown, max: number): string {
+  return typeof value === 'string' ? value.trim().slice(0, max) : '';
+}
+
+// Anki-style scheduling: each rating moves the next review date.
+function scheduleCard(card: any, rating: 'again' | 'hard' | 'good' | 'easy', now: number) {
+  let ease = Number(card.ease) || 2.5;
+  let days = Number(card.intervalDays) || 0;
+  let lapses = Number(card.lapses) || 0;
+  let dueAt: number;
+
+  if (rating === 'again') {
+    ease = Math.max(1.3, ease - 0.2);
+    lapses += 1;
+    days = 0;
+    dueAt = now + 10 * 60 * 1000;
+  } else {
+    if (rating === 'hard') {
+      ease = Math.max(1.3, ease - 0.15);
+      days = days === 0 ? 1 : Math.max(1, days * 1.2);
+    } else if (rating === 'good') {
+      days = days === 0 ? 1 : days * ease;
+    } else {
+      ease += 0.15;
+      days = days === 0 ? 4 : days * ease * 1.3;
+    }
+    days = Math.round(days * 100) / 100;
+    dueAt = now + days * 24 * 60 * 60 * 1000;
+  }
+
+  return {
+    ease,
+    intervalDays: days,
+    lapses,
+    reps: (Number(card.reps) || 0) + 1,
+    dueAt: new Date(dueAt).toISOString(),
+    lastReviewedAt: new Date(now).toISOString(),
+  };
+}
+
+function deckView(deck: any, cards: any[], now: number) {
+  const mine = cards.filter((c) => c.deckId === deck.id);
+  return {
+    id: deck.id,
+    name: deck.name,
+    cardCount: mine.length,
+    dueCount: mine.filter((c) => new Date(c.dueAt).getTime() <= now).length,
+  };
+}
+
+apiRouter.post('/ai/questions-from-image', async (req: Request, res: Response) => {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Sign in first.' });
+
+  const { imageBase64, mimeType, count } = req.body || {};
+  if (typeof imageBase64 !== 'string' || imageBase64.length === 0) {
+    return res.status(400).json({ error: 'No image received.' });
+  }
+  if (imageBase64.length > 6_000_000) {
+    return res.status(413).json({ error: 'Image is too large. Try a smaller photo.' });
+  }
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return res.status(500).json({ error: 'AI is not set up yet.' });
+
+  const total = Math.min(Math.max(Number(count) || 5, 3), 10);
+  const prompt = `You are writing multiple-choice practice questions for a student, based only on the study material in this image.
+Write ${total} questions. Mix recall questions with understanding questions.
+Each question must have exactly 4 short options, with only one correct option.
+The "answer" must be copied exactly from one of the options.
+Make the wrong options plausible, but clearly wrong to someone who knows the material.
+Do not put hints in the question text.
+Pick one short subject name for the set, such as "Physics" or "Biology".
+Return only JSON in this shape:
+{"deckName":"Physics","questions":[{"question":"...","options":["...","...","...","..."],"answer":"..."}]}
+If the image has no study content, return an empty questions list.`;
+
+  try {
+    const ai = new GoogleGenAI({ apiKey });
+    const result = await ai.models.generateContent({
+      model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { inlineData: { mimeType: String(mimeType || 'image/jpeg'), data: imageBase64 } },
+            { text: prompt },
+          ],
+        },
+      ],
+      config: { responseMimeType: 'application/json' },
+    });
+
+    const parsed = JSON.parse(result.text || '{}');
+    const questions = (Array.isArray(parsed.questions) ? parsed.questions : [])
+      .map((q: any) => ({
+        question: cleanText(q?.question, 300),
+        options: Array.isArray(q?.options) ? q.options.map((o: any) => cleanText(o, 200)) : [],
+        answer: cleanText(q?.answer, 200),
+      }))
+      .filter((q: any) => q.question && q.options.length === 4 && q.options.every((o: string) => o) && q.options.includes(q.answer));
+
+    return res.json({ deckName: cleanText(parsed.deckName, 60) || 'General', questions });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Could not make questions from this photo.' });
+  }
+});
+
+apiRouter.get('/flashcards/decks', (req: Request, res: Response) => {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Sign in first.' });
+  const db = dbManager.getData();
+  const now = Date.now();
+  const decks = db.flashcardDecks
+    .filter((d: any) => d.userId === user.id)
+    .map((d: any) => deckView(d, db.flashcards, now));
+  return res.json({ decks });
+});
+
+apiRouter.post('/flashcards/decks', (req: Request, res: Response) => {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Sign in first.' });
+  const name = cleanText(req.body?.name, 60);
+  if (!name) return res.status(400).json({ error: 'Give the deck a name.' });
+
+  let deck: any = null;
+  dbManager.update((state) => {
+    deck = state.flashcardDecks.find(
+      (d: any) => d.userId === user.id && d.name.toLowerCase() === name.toLowerCase()
+    );
+    if (!deck) {
+      deck = { id: generateId('deck'), userId: user.id, name, createdAt: new Date().toISOString() };
+      state.flashcardDecks.push(deck);
+    }
+  });
+  return res.json({ deck: deckView(deck, dbManager.getData().flashcards, Date.now()) });
+});
+
+apiRouter.delete('/flashcards/decks/:id', (req: Request, res: Response) => {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Sign in first.' });
+  const deckId = String(req.params.id);
+  let found = false;
+  dbManager.update((state) => {
+    const idx = state.flashcardDecks.findIndex((d: any) => d.id === deckId && d.userId === user.id);
+    if (idx === -1) return;
+    found = true;
+    state.flashcardDecks.splice(idx, 1);
+    state.flashcards = state.flashcards.filter((c: any) => c.deckId !== deckId);
+  });
+  if (!found) return res.status(404).json({ error: 'Deck not found.' });
+  return res.json({ ok: true });
+});
+
+apiRouter.get('/flashcards/decks/:id/cards', (req: Request, res: Response) => {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Sign in first.' });
+  const db = dbManager.getData();
+  const deck = db.flashcardDecks.find((d: any) => d.id === req.params.id && d.userId === user.id);
+  if (!deck) return res.status(404).json({ error: 'Deck not found.' });
+  const cards = db.flashcards
+    .filter((c: any) => c.deckId === deck.id)
+    .sort((a: any, b: any) => new Date(a.dueAt).getTime() - new Date(b.dueAt).getTime());
+  return res.json({ deck: deckView(deck, db.flashcards, Date.now()), cards });
+});
+
+apiRouter.post('/flashcards/cards', (req: Request, res: Response) => {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Sign in first.' });
+  const { deckId, deckName, cards } = req.body || {};
+  if (!Array.isArray(cards)) return res.status(400).json({ error: 'No cards received.' });
+
+  const clean = cards
+    .map((c: any) => ({ question: cleanText(c?.question, 300), answer: cleanText(c?.answer, 600) }))
+    .filter((c: any) => c.question && c.answer)
+    .slice(0, 100);
+  if (clean.length === 0) return res.status(400).json({ error: 'No valid cards to save.' });
+
+  let deck: any = null;
+  let saved = 0;
+  dbManager.update((state) => {
+    if (typeof deckId === 'string' && deckId) {
+      deck = state.flashcardDecks.find((d: any) => d.id === deckId && d.userId === user.id);
+    } else {
+      const name = cleanText(deckName, 60) || 'General';
+      deck = state.flashcardDecks.find(
+        (d: any) => d.userId === user.id && d.name.toLowerCase() === name.toLowerCase()
+      );
+      if (!deck) {
+        deck = { id: generateId('deck'), userId: user.id, name, createdAt: new Date().toISOString() };
+        state.flashcardDecks.push(deck);
+      }
+    }
+    if (!deck) return;
+
+    const now = new Date().toISOString();
+    for (const c of clean) {
+      state.flashcards.push({
+        id: generateId('card'),
+        deckId: deck.id,
+        userId: user.id,
+        question: c.question,
+        answer: c.answer,
+        createdAt: now,
+        dueAt: now, // new cards are due straight away
+        intervalDays: 0,
+        ease: 2.5,
+        reps: 0,
+        lapses: 0,
+        lastReviewedAt: null,
+      });
+      saved += 1;
+    }
+  });
+
+  if (!deck) return res.status(404).json({ error: 'Deck not found.' });
+  return res.json({ saved, deck: deckView(deck, dbManager.getData().flashcards, Date.now()) });
+});
+
+apiRouter.delete('/flashcards/cards/:id', (req: Request, res: Response) => {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Sign in first.' });
+  const cardId = String(req.params.id);
+  let found = false;
+  dbManager.update((state) => {
+    const idx = state.flashcards.findIndex((c: any) => c.id === cardId && c.userId === user.id);
+    if (idx === -1) return;
+    found = true;
+    state.flashcards.splice(idx, 1);
+  });
+  if (!found) return res.status(404).json({ error: 'Card not found.' });
+  return res.json({ ok: true });
+});
+
+apiRouter.post('/flashcards/cards/:id/review', (req: Request, res: Response) => {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Sign in first.' });
+  const rating = String(req.body?.rating || '');
+  if (!['again', 'hard', 'good', 'easy'].includes(rating)) {
+    return res.status(400).json({ error: 'Rating must be again, hard, good or easy.' });
+  }
+  const cardId = String(req.params.id);
+  let updated: any = null;
+  dbManager.update((state) => {
+    const card = state.flashcards.find((c: any) => c.id === cardId && c.userId === user.id);
+    if (!card) return;
+    Object.assign(card, scheduleCard(card, rating as 'again' | 'hard' | 'good' | 'easy', Date.now()));
+    updated = card;
+  });
+  if (!updated) return res.status(404).json({ error: 'Card not found.' });
+  return res.json({ card: updated });
+});
+
+// Quiz results for this student, per chosen hub subject.
+// Counts attempts on quizzes the hub links to, plus all quizzes by the hub's creator.
+apiRouter.get('/hubs/:id/my-quiz-progress', (req: Request, res: Response) => {
+  const c = topicContext(req, res);
+  if (!c) return;
+  if (!c.user || !c.isActive) return res.status(403).json({ error: 'Only approved members have a dashboard.' });
+
+  const subjects: string[] = visibleSubjects(c.hub, c.member);
+  const email = c.user.email.toLowerCase();
+
+  const linkedQuizIds = new Set<string>(
+    c.db.quizzes
+      .filter((q: any) => q.creatorId === c.hub.creatorId || (c.hub.assessmentQuizIds || []).includes(q.id))
+      .map((q: any) => q.id)
+  );
+  const quizTitle = new Map<string, string>(c.db.quizzes.map((q: any) => [q.id, q.title]));
+
+  const mine = c.db.attempts.filter(
+    (a: any) =>
+      linkedQuizIds.has(a.quizId) &&
+      (a.userId === c.user!.id || String(a.participantEmail || '').toLowerCase() === email)
+  );
+
+  const rows = subjects.map((subject) => {
+    const results: { attemptId: string; quizId: string; quizTitle: string; pct: number; completedAt: string }[] = [];
+    for (const a of mine) {
+      const hit = Object.entries(a.subjectScores || {}).find(([name]) => sameName(name, subject));
+      if (!hit) continue;
+      results.push({
+        attemptId: a.id,
+        quizId: a.quizId,
+        quizTitle: quizTitle.get(a.quizId) || 'Quiz',
+        pct: Math.round(Number((hit[1] as any).percentage) || 0),
+        completedAt: a.completedAt,
+      });
+    }
+    results.sort((x, y) => new Date(y.completedAt).getTime() - new Date(x.completedAt).getTime());
+
+    const avg = results.length ? Math.round(results.reduce((s, r) => s + r.pct, 0) / results.length) : null;
+    const verdict: 'strong' | 'average' | 'weak' | 'not_enough_data' =
+      avg === null ? 'not_enough_data' : avg >= STRONG_MARK ? 'strong' : avg < WEAK_MARK ? 'weak' : 'average';
+
+    return {
+      subject,
+      attempts: results.length,
+      averagePct: avg,
+      bestPct: results.length ? Math.max(...results.map((r) => r.pct)) : null,
+      latestPct: results[0]?.pct ?? null,
+      verdict,
+      recent: results.slice(0, 5),
+    };
+  });
+
+  return res.json({
+    hubId: c.hub.id,
+    subjects: rows,
+    strongSubjects: rows.filter((r) => r.verdict === 'strong').map((r) => r.subject),
+    weakSubjects: rows.filter((r) => r.verdict === 'weak').map((r) => r.subject),
+  });
+});
+
+apiRouter.get('/hubs/:id/my-progress', (req: Request, res: Response) => {
+  const c = topicContext(req, res);
+  if (!c) return;
+  if (!c.user || !c.isActive) return res.status(403).json({ error: 'Only approved members have a dashboard.' });
+  const subjects = visibleSubjects(c.hub, c.member);
+  let totalTopics = 0;
+  let doneTopics = 0;
+  const bySubject = subjects.map((subject) => {
+    const topics = c.db.hubTopics.filter((t) => t.hubId === c.hub.id && t.status === 'published' && sameName(t.subject, subject));
+    const rows = topics.map((t) => {
+      const p = topicProgressFor(c.db, c.hub.id, t.id, c.user!.id);
+      return { topic: t, p, completed: isTopicCompleted(t, p) };
+    });
+    const completed = rows.filter((r) => r.completed).length;
+    const quizzed = rows.filter((r) => r.p && (r.p.attempts ?? 0) > 0 && r.p.bestPct !== undefined);
+    const avg = quizzed.length ? Math.round(quizzed.reduce((s, r) => s + (r.p!.bestPct ?? 0), 0) / quizzed.length) : null;
+    let verdict: 'strong' | 'average' | 'weak' | 'not_enough_data' = 'not_enough_data';
+    if (quizzed.length >= MIN_QUIZZES_FOR_VERDICT && avg !== null) verdict = avg >= STRONG_MARK ? 'strong' : avg < WEAK_MARK ? 'weak' : 'average';
+    totalTopics += topics.length;
+    doneTopics += completed;
+    return {
+      subject,
+      topicsTotal: topics.length,
+      topicsCompleted: completed,
+      progressPct: topics.length ? Math.round((completed / topics.length) * 100) : 0,
+      quizzesTaken: quizzed.length,
+      averageScorePct: avg,
+      verdict,
+      needsRevision: rows
+        .filter((r) => r.p && (r.p.attempts ?? 0) > 0 && (r.p.bestPct ?? 100) < WEAK_MARK)
+        .map((r) => ({ topicId: r.topic.id, title: r.topic.title, bestPct: r.p!.bestPct ?? 0 })),
+      topics: rows.map((r) => ({ topicId: r.topic.id, title: r.topic.title, completed: r.completed, contentDone: !!r.p?.contentDone, bestPct: r.p?.bestPct ?? null })),
+    };
+  });
+  return res.json({
+    hubId: c.hub.id,
+    overallProgressPct: totalTopics ? Math.round((doneTopics / totalTopics) * 100) : 0,
+    topicsCompleted: doneTopics,
+    topicsTotal: totalTopics,
+    strongSubjects: bySubject.filter((s) => s.verdict === 'strong').map((s) => s.subject),
+    weakSubjects: bySubject.filter((s) => s.verdict === 'weak').map((s) => s.subject),
+    passMark: PASS_MARK,
+    subjects: bySubject,
+  });
+});
